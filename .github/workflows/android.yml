@@ -1,0 +1,90 @@
+name: Android wheel
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/android/**', '.github/workflows/android.yml']
+
+concurrency: android-wheel
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    env:
+      API: '28'
+      NDK: '28.2.13676358'
+      PYTHON_ANDROID: '3.14.5'
+      PYTHON_SHA256: f008321abf837fcaec569df143283ece0e764b18d8c75763200160553f906af1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: release
+        name: Find unpublished upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/EndstoneMC/endweave/releases/latest > release.json
+          tag=$(jq -r .tag_name release.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "android-$tag" >/dev/null 2>&1; then
+            echo "Already published android-$tag"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.release.outputs.tag
+        with:
+          repository: EndstoneMC/endweave
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          path: upstream
+          persist-credentials: false
+      - name: Compile and package ARM64
+        if: steps.release.outputs.tag
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install nanobind==3.1.0 wheel==0.45.1 packaging
+          python .github/android/prepare.py
+          ndk="$ANDROID_HOME/ndk/$NDK"
+          if [[ ! -d "$ndk" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK"
+          fi
+          cmake -S .github/android -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API \
+            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DROOT="$PWD" -DPYVER="${PYTHON_ANDROID%.*}" \
+            -DNB="$(python -m nanobind --include_dir | xargs dirname)"
+          cmake --build build --target _pipeline -j2
+          python .github/android/pack.py
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.tag
+        with:
+          name: android-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-wheel
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release create "android-$TAG" ./*.whl --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "EndWeave $TAG · Android ARM64" \
+            --notes "Unofficial Android ARM64 build of https://github.com/EndstoneMC/endweave/releases/tag/$TAG for the EndWeave client runtime."
