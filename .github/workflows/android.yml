@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.release.outputs.tag }}
+      published: ${{ steps.release.outputs.published }}
     env:
       API: '28'
       NDK: '28.2.13676358'
@@ -26,27 +27,26 @@ jobs:
         with:
           persist-credentials: false
       - id: release
-        name: Find unpublished upstream release
+        name: Check latest upstream release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api repos/EndstoneMC/endweave/releases/latest > release.json
           tag=$(jq -r .tag_name release.json)
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if gh release view "android-$tag" >/dev/null 2>&1; then
-            echo "Already published android-$tag"
-            exit 0
-          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "android-$tag" --json tagName >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
-        if: steps.release.outputs.tag
+        if: steps.release.outputs.published != 'true'
         with:
           repository: EndstoneMC/endweave
           ref: refs/tags/${{ steps.release.outputs.tag }}
           path: upstream
           persist-credentials: false
       - name: Compile and package ARM64
-        if: steps.release.outputs.tag
+        if: steps.release.outputs.published != 'true'
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
@@ -65,7 +65,7 @@ jobs:
           cmake --build build --target _pipeline -j2
           python .github/android/pack.py
       - uses: actions/upload-artifact@v4
-        if: steps.release.outputs.tag
+        if: steps.release.outputs.published != 'true'
         with:
           name: android-wheel
           path: dist/*.whl
@@ -79,12 +79,31 @@ jobs:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
+        if: needs.build.outputs.published != 'true'
         with:
           name: android-wheel
-      - env:
+      - name: Sync upstream release notes and publish new wheels
+        env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build.outputs.tag }}
+          PUBLISHED: ${{ needs.build.outputs.published }}
         run: |
-          gh release create "android-$TAG" ./*.whl --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "EndWeave $TAG · Android ARM64" \
-            --notes "Unofficial Android ARM64 build of https://github.com/EndstoneMC/endweave/releases/tag/$TAG for the EndWeave client runtime."
+          gh api "repos/EndstoneMC/endweave/releases/tags/$TAG" > upstream.json
+          title=$(jq -r '.name // .tag_name' upstream.json)
+          jq -rj '[(.body // "" | sub("\\s+$"; "")),
+            ("> Unofficial Android ARM64 build of [EndWeave](" + .html_url + ").")]
+            | map(select(length > 0)) | join("\n\n")' upstream.json > notes.md
+
+          if [[ "$PUBLISHED" == true ]]; then
+            gh release view "android-$TAG" --json name,body > current.json
+            if jq -e --arg title "$title" --rawfile body notes.md \
+                '.name == $title and .body == $body' current.json >/dev/null; then
+              echo "Release already in sync"
+              exit 0
+            fi
+            gh release edit "android-$TAG" --title "$title" --notes-file notes.md
+          else
+            gh release create "android-$TAG" ./*.whl --target "$GITHUB_SHA" \
+              --title "$title" --notes-file notes.md
+          fi
